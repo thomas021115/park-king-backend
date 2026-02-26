@@ -1,0 +1,293 @@
+// 1) 連線設定 -------------------------------------------------
+// 透過 .env 的 DATABASE_URL 連到 MySQL
+datasource db {
+  provider = "mysql"                         // 使用 MySQL
+  url      = env("DATABASE_URL")             // 讀取連線字串（例如：mysql://user:pass@host:3306/db）
+}
+
+// 產生 Prisma Client（讓程式用 TypeScript 操作資料庫）
+generator client {
+  provider = "prisma-client-js"              // 產生 Prisma Client
+  output = "../src/generated/prisma"
+}
+
+// 2) Enums (列舉型別) -----------------------------------------
+// 車位狀態（控制能否被搜尋/預訂）
+enum SpaceStatus {
+  AVAILABLE   // 可被搜尋/預訂
+  UNLISTED    // 下架，不對外顯示
+  BLOCKED     // 封鎖/維修中
+}
+
+// 車位預訂狀態（駕駛端的訂單生命周期）
+enum BookingStatus {
+  CONFIRMED   // 已確認（尚未開始）
+  ACTIVE      // 進行中（駕駛已進場）
+  COMPLETED   // 已完成（駕駛離場）
+  CANCELLED   // 已取消
+}
+
+// 付款狀態（僅做基本模擬；正式金流串接再擴充）
+enum PaymentStatus {
+  PENDING     // 付款待處理
+  PAID        // 已付款
+  REFUNDED    // 已退款
+  FAILED      // 付款失敗
+}
+
+// 角色種類（多對多：User.roles）--------------------------------
+// 使用 Prisma 自動中介表，不寫顯式 UserRole
+enum RoleType {
+  DRIVER      // 駕駛 / 一般使用者
+  SPACE_OWNER // 車位主
+  ADMIN       // 管理員
+}
+
+// 3) 角色（Prisma 自動多對多，無顯式中介表） -----------------
+// 用於指派使用者權限
+model Role {
+  id    String   @id @default(cuid())  // 角色主鍵 ID（cuid）
+  name  RoleType @unique               // 角色名稱（唯一，如 DRIVER / SPACE_OWNER / ADMIN）
+  users User[]                         // 與使用者多對多（Prisma 會自動建隱藏中介表）
+}
+
+// 4) Users / Auth (使用者與驗證) -------------------------------
+// 平台使用者（含 OAuth 與自訂密碼登入）
+model User {
+  id         String   @id @default(cuid()) // 使用者主鍵 ID
+  nickname   String                           // 顯示暱稱
+
+  // 登入資訊（Credentials）
+  email      String   @unique                 // 電子郵件（唯一，主要登入識別）
+  password   String?                          // 雜湊後密碼（OAuth 用戶可為 null）
+
+  // OAuth 欄位（Google 等）
+  authProvider String?                        // 供應商："google" | "credentials" | ...
+  providerId   String? @unique                // 供應商的使用者 ID（例如 Google 的 sub，唯一）
+
+  phone      String?                          // 手機（可選）
+  createdAt  DateTime @default(now())         // 建立時間
+  updatedAt  DateTime @updatedAt              // 最後更新時間（Prisma 自動更新）
+  isDelete   Boolean  @default(false)         // 是否刪除
+  isVerified Boolean  @default(false)         // ✅ 信箱是否驗證
+
+  // 角色（多對多）：由 Prisma 自動建立隱藏中介表 _UserToRole
+  roles      Role[]
+
+  // 關聯（下方各模組）
+  vehicles                Vehicle[]                     // 擁有的車輛清單
+  personalParkingSpaces   PersonalParkingSpace[]        // 擁有的個人車位
+  personalSpaceBookings   PersonalParkingSpaceBooking[] // 以駕駛身份的車位預訂
+  reviewsReceived         Review[]      @relation("ReviewedUser") // 收到的評價（對人）
+  reviewsGiven            Review[]      @relation("Reviewer")     // 給出的評價
+  sentMessages            Message[]     @relation("Sender")       // 發送的訊息
+  receivedMessages        Message[]     @relation("Receiver")     // 接收的訊息
+  favoriteSpaces          FavoriteSpace[]                           // 收藏的車位
+  resetTokens             PasswordResetToken[]                      // 忘記密碼的重設 Token
+}
+
+// 5) Vehicles (車輛) -------------------------------------------
+// 會員車輛（預訂時需指定使用哪台車）
+model Vehicle {
+  id        String  @id @default(cuid())                   // 車輛主鍵 ID
+  owner     User    @relation(fields: [ownerId], references: [id]) // 車主（外鍵）
+  ownerId   String                                         // 車主 User.id
+
+  plateNumber String @unique                               // 車牌（唯一）
+  photo      String?                                       // 車輛照片檔名/URL（可空，放 public/imgs/vehicles）
+
+  createdAt DateTime @default(now())                       // 建立時間
+  updatedAt DateTime @updatedAt                            // 最後更新時間
+
+  personalSpaceBookings PersonalParkingSpaceBooking[]       // 參與之車位預訂（被哪筆訂單使用過）
+
+  @@index([ownerId])                                       // 依車主查詢索引
+}
+
+// 6) 個人車位 -------------------------------------------------
+// 車位主上架的私人車位
+model PersonalParkingSpace {
+  id        String @id @default(cuid())                    // 車位主鍵 ID
+  owner     User   @relation(fields: [ownerId], references: [id]) // 車位主（外鍵）
+  ownerId   String                                         // 車位主 User.id
+
+  // 位置資訊
+  address   String                                         // 地址（展示與搜尋用）
+  latitude  Decimal @db.Decimal(10, 6)                     // 緯度（地圖用）
+  longitude Decimal @db.Decimal(10, 6)                     // 經度（地圖用）
+
+  // 規格與價格
+  type       String                                        // 類型：INDOOR/OUTDOOR/COVERED（想更嚴謹可改 enum）
+  hourlyRate Int                                           // 每小時費率（TWD）
+
+  // 描述與標示
+  description  String                                      // 車位描述（敘述）
+  instructions String                                      // 停車說明（步驟/注意事項）
+  photos       Json                                        // 照片陣列 JSON（字串清單）
+  tags         Json                                        // 標籤陣列 JSON（字串清單）
+
+  status     SpaceStatus @default(AVAILABLE)               // 車位狀態（上架/下架/封鎖）
+
+  createdAt  DateTime @default(now())                      // 建立時間
+  updatedAt  DateTime @updatedAt                           // 最後更新時間
+
+  // 關聯
+  bookings       PersonalParkingSpaceBooking[]             // 預訂紀錄
+  reviews        Review[]                                  // 評價（對車位）
+  availabilities Availability[]                            // 可用時段設定
+  favorites      FavoriteSpace[]                           // 收藏紀錄（被哪些使用者收藏）
+
+  // 查詢索引
+  @@index([ownerId])                                       // 依車位主查詢
+  @@index([latitude, longitude])                           // 地圖周邊查詢
+  @@index([status])                                        // 狀態查詢（上架/下架）
+}
+
+// 可用時段（定義某車位可出租的時間區段）-----------------------
+model Availability {
+  id        String @id @default(cuid())                    // 可用時段主鍵 ID
+  space     PersonalParkingSpace @relation(fields: [spaceId], references: [id]) // 所屬車位
+  spaceId   String                                         // 車位外鍵
+
+  startTime DateTime                                       // 開始時間（需程式檢查 < endTime）
+  endTime   DateTime                                       // 結束時間
+
+  @@index([spaceId, startTime, endTime])                   // 時段查詢加速（重疊檢查使用）
+}
+
+// 個人車位預訂訂單 --------------------------------------------
+// 駕駛對某車位建立的訂單
+model PersonalParkingSpaceBooking {
+  id         String @id @default(cuid())                   // 訂單主鍵 ID
+  driver     User   @relation(fields: [driverId], references: [id]) // 駕駛（外鍵）
+  driverId   String                                         // 駕駛 User.id
+  space      PersonalParkingSpace @relation(fields: [spaceId], references: [id]) // 車位（外鍵）
+  spaceId    String                                         // 車位 ID
+  vehicle    Vehicle @relation(fields: [vehicleId], references: [id])            // 使用之車輛（外鍵）
+  vehicleId  String                                         // 車輛 ID
+
+  // 訂單核心資料
+  startTime  DateTime                                       // 進場時間
+  endTime    DateTime                                       // 離場時間
+  totalPrice Int                                            // 總價（下單時計算並固化）
+  status     BookingStatus   @default(CONFIRMED)            // 訂單狀態
+  paymentStatus PaymentStatus @default(PENDING)             // 付款狀態
+
+  createdAt  DateTime @default(now())                       // 建立時間
+  updatedAt  DateTime @updatedAt                            // 最後更新時間
+
+  // 查詢索引（重疊檢查/報表用）
+  @@index([driverId])                                       // 依駕駛查詢
+  @@index([spaceId])                                        // 依車位查詢
+  @@index([startTime, endTime])                             // 時段重疊檢查
+}
+
+// 7) 評價 / 訊息 / 收藏 ---------------------------------------
+// 評價（對人或對車位；此版約束「對車位的評論」一人僅一筆）
+model Review {
+  id              String @id @default(cuid())             // 評價主鍵 ID
+  reviewer        User   @relation("Reviewer", fields: [reviewerId], references: [id]) // 評價者
+  reviewerId      String                                   // 評價者 User.id
+
+  reviewedUser    User?  @relation("ReviewedUser", fields: [reviewedUserId], references: [id]) // 被評價的使用者（可空）
+  reviewedUserId  String?                                  // 被評價者 User.id（可空）
+  reviewedSpace   PersonalParkingSpace @relation(fields: [reviewedSpaceId], references: [id])  // 被評價的車位（此版設定為必填）
+  reviewedSpaceId String                                   // 被評價的車位 ID（設定為非空，才能做唯一鍵）
+
+  rating   Int                                            // 星等（1~5）
+  comment  String?                                        // 評語（可空）
+  createdAt DateTime @default(now())                      // 建立時間
+
+  @@index([reviewedUserId])                               // 查人評價
+  @@index([reviewedSpaceId])                              // 查車位評價
+  @@unique([reviewerId, reviewedSpaceId], map: "unique_reviewer_space") // 同一人對同一車位僅能評一次
+}
+
+// 私訊（使用者對使用者）---------------------------------------
+// 可選綁定 bookingId 表示屬於某筆訂單對話
+model Message {
+  id         String @id @default(cuid())                  // 訊息主鍵 ID
+  sender     User   @relation("Sender", fields: [senderId], references: [id])   // 寄件者
+  senderId   String                                      // 寄件者 User.id
+  receiver   User   @relation("Receiver", fields: [receiverId], references: [id]) // 收件者
+  receiverId String                                      // 收件者 User.id
+
+  content    String                                      // 訊息內容
+  createdAt  DateTime @default(now())                    // 建立時間
+
+  bookingId  String?                                     //（可選）若屬於某車位訂單對話，存該訂單 ID
+
+  @@index([senderId, receiverId])                        // 會話查詢（雙向）
+}
+
+// 收藏的車位（使用者 x 車位）----------------------------------
+// 複合主鍵避免重複收藏
+model FavoriteSpace {
+  user      User                  @relation(fields: [userId], references: [id]) // 收藏者
+  userId    String                                      // 收藏者 User.id
+  space     PersonalParkingSpace  @relation(fields: [spaceId], references: [id]) // 被收藏之車位
+  spaceId   String                                      // 車位 ID
+  createdAt DateTime @default(now())                    // 收藏時間
+
+  @@id([userId, spaceId])                               // 複合主鍵：一個人對同一車位只能收藏一次
+  @@index([spaceId])                                    // 反查「誰收藏了此車位」
+}
+
+// 8) 忘記密碼重設 ---------------------------------------------
+// 透過一次性 token 驗證，完成密碼重設流程
+model PasswordResetToken {
+  id        String  @id @default(cuid())                // Token 主鍵 ID
+  user      User    @relation(fields: [userId], references: [id]) // 所屬使用者
+  userId    String                                      // 使用者 User.id
+  token     String  @unique                             // 隨機 Token（唯一，單次使用）
+  expiresAt DateTime                                    // 到期時間（過期失效）
+  usedAt    DateTime?                                   // 實際使用時間（未用為 null）
+  createdAt DateTime @default(now())                    // 建立時間
+
+  @@index([userId])                                     // 依使用者查詢
+}
+
+// 停車場基本資訊模型 (TaipeiParkingLot)
+model TaipeiParkingLot {
+  id               String    @id @db.VarChar(50) 
+  name             String
+  area             String?   // 新增：區域
+  address          String
+  
+  lat              Decimal   @db.Decimal(10, 6) @map("latitude") 
+  lon              Decimal   @db.Decimal(10, 6) @map("longitude") 
+  
+  totalCar         Int
+  pregnancyFirst   Int?      // 新增：孕婦優先車位
+  handicapFirst    Int?      // 新增：身障優先車位
+  serviceTime      String?   // 新增：服務時間描述
+  
+  payEx            String?   @db.Text @map("payExDescription") // 費率文字描述（保留）
+  summary          String?   @db.Text
+  tel              String?
+  
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  
+  // 關聯到費率表
+  fares            ParkingFare[] 
+  
+  @@index([lat, lon]) 
+  @@map("parking_lot_basic")
+}
+
+// 停車場費率結構模型 (ParkingFare)
+model ParkingFare {
+  id               Int      @id @default(autoincrement())
+  
+  parkingLotId     String
+  parkingLot       TaipeiParkingLot @relation(fields: [parkingLotId], references: [id])
+  
+  dateType         String   // 例如: "Holiday", "WorkingDay"
+  period           String   // 例如: "08~20"
+  fare             Int      // 費率 (元/時或/半小時)
+  
+  @@unique([parkingLotId, dateType, period]) // 確保同一停車場的同一時段費率唯一
+  @@index([parkingLotId]) // 加速外鍵查詢
+  @@map("parking_lot_fares")
+}

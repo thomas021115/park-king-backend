@@ -1,0 +1,13 @@
+version: "3.8"
+
+services:
+  # --- Redis 服務 ---
+  redis:
+    image: redis:latest # 使用輕量級的 Redis 映像檔
+    container_name: my-redis # 可選：給容器一個易於辨識的名稱
+    # 將容器的 6379 埠號映射到主機的 6379 埠號
+    ports:
+      - "6379:6379"
+    restart: always # 確保服務在退出或崩潰時自動重啟
+    # 可選：設定一個簡單的密碼 (如果您的 redisService.ts 需要 AUTH)
+    # command: redis-server --requirepass your_strong_password
